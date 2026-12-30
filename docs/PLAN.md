@@ -3,7 +3,7 @@
 ## 1. Problem and Target User
 Small and mid-sized e-commerce teams need a reliable bridge between a storefront that emits order webhooks and an invoicing API. Naive synchronous handlers drop orders during downstream outages, create duplicate invoices when webhooks are retried, or stall under load.
 
-`order-sync` solves this with a minimal, self-contained Python 3.14 service:
+`order-sync` solves this with a minimal, self-contained Python 3.12+ service (tests run on Python 3.14):
 - Validates incoming webhooks (HMAC-SHA256, replay window, streaming body size limit).
 - Persists events durably in SQLite (WAL mode) before acknowledging with `202 Accepted`.
 - Processes events asynchronously via a worker with exponential backoff, capped `Retry-After` handling, lease fencing, and crash recovery.
@@ -16,6 +16,7 @@ Small and mid-sized e-commerce teams need a reliable bridge between a storefront
 - Multi-tenant authentication, OAuth flows, or user accounts.
 - Web dashboard / frontend UI.
 - Real payment gateways, live storefront credentials, or production deployment manifests.
+- Order edits/updates (service covers "order created" webhooks only, with one invoice per `order_id`).
 - Exactly-once distributed transactions (explicitly out of scope; idempotency keys handle deduplication).
 - Automatic TLS termination or reverse-proxy configuration.
 
@@ -54,14 +55,14 @@ sequenceDiagram
         D-->>A: created=False
         A-->>S: 202 Accepted (event_id, duplicate=True)
     end
-    W->>D: BEGIN IMMEDIATE claim (next_attempt_at <= now) -> processing, attempts=1
-    W->>I: POST /invoices (Idempotency-Key: inv-{event_id})
+    W->>D: BEGIN IMMEDIATE claim (next_attempt_at <= now) -> processing, attempts=1, lease_token=1
+    W->>I: POST /invoices (Idempotency-Key: inv-{order_id})
     I-->>W: 429 Too Many Requests (Retry-After: 2)
-    W->>D: Schedule retry WHERE status=processing AND attempts=1 -> pending
-    W->>D: Re-claim when next_attempt_at <= now -> processing, attempts=2
-    W->>I: POST /invoices (Idempotency-Key: inv-{event_id})
+    W->>D: Schedule retry WHERE status=processing AND lease_token=1 -> pending
+    W->>D: Re-claim when next_attempt_at <= now -> processing, attempts=2, lease_token=2
+    W->>I: POST /invoices (Idempotency-Key: inv-{order_id})
     I-->>W: 201 Created (invoice_id)
-    W->>D: Mark completed WHERE status=processing AND attempts=2 (invoice_id)
+    W->>D: Mark completed WHERE status=processing AND lease_token=2 (invoice_id)
 ```
 
 ## 4. Modules and Key Signatures
@@ -72,7 +73,7 @@ Package root: `src/order_sync/`. Strict typing everywhere; no `Any`. I/O isolate
 | `config.py` | Load and validate env-only settings; fail fast if required secrets are missing. | `Settings` (frozen dataclass incl. `max_retry_after_seconds: float = 3600.0`); `load_settings(env: Mapping[str, str] \| None = None) -> Settings` |
 | `models.py` | Pydantic v2 DTOs and pure order-to-invoice transform. | `EventStatus`, `OrderLineItem`, `OrderWebhookPayload`, `InvoiceRequest`, `InvoiceResponse`, `EventRecord`, `WebhookAcceptedResponse`, `EventListResponse`, `RetryResponse`, `HealthResponse`; `transform_order_to_invoice(payload: OrderWebhookPayload) -> InvoiceRequest` |
 | `security.py` | HMAC-SHA256 verification, replay check, signing helper, constant-time bearer check. | `compute_signature(secret: str, timestamp: int, raw_body: bytes) -> str`; `verify_webhook_signature(secret: str, timestamp_header: str \| None, signature_header: str \| None, raw_body: bytes, now: float, max_skew_seconds: int) -> None`; `verify_admin_token(expected_token: str, authorization_header: str \| None) -> bool` |
-| `storage.py` | SQLite WAL persistence (connection per operation, `busy_timeout=5000`, `isolation_level=None`), atomic claiming, fenced transitions, crash recovery. | `EventStore(db_path: str \| Path, clock: Callable[[], float] = time.time)`: `init_schema() -> None`, `insert_event(event_id: str, order_id: str, payload_json: str, idempotency_key: str) -> tuple[EventRecord, bool]`, `claim_next_event(lease_seconds: float) -> EventRecord \| None`, `mark_completed(event_id: str, expected_attempts: int, invoice_id: str) -> bool`, `schedule_retry(event_id: str, expected_attempts: int, next_attempt_at: float, reason: str) -> bool`, `mark_failed(event_id: str, expected_attempts: int, reason: str) -> bool`, `recover_stuck_events(lease_seconds: float) -> int`, `list_events(status: EventStatus \| None = None, limit: int = 50, offset: int = 0) -> list[EventRecord]`, `get_event(event_id: str) -> EventRecord \| None`, `reset_event_for_retry(event_id: str) -> EventRecord \| None` |
+| `storage.py` | SQLite WAL persistence (connection per operation, `busy_timeout=5000`, `isolation_level=None`), atomic claiming, fenced transitions, crash recovery. | `EventStore(db_path: str \| Path, clock: Callable[[], float] = time.time)`: `init_schema() -> None`, `insert_event(event_id: str, order_id: str, payload_json: str, idempotency_key: str) -> tuple[EventRecord, bool]`, `claim_next_event(lease_seconds: float) -> EventRecord \| None`, `mark_completed(event_id: str, lease_token: int, invoice_id: str) -> bool`, `schedule_retry(event_id: str, lease_token: int, next_attempt_at: float, reason: str) -> bool`, `mark_failed(event_id: str, lease_token: int, reason: str) -> bool`, `recover_stuck_events(lease_seconds: float) -> int`, `list_events(status: EventStatus \| None = None, limit: int = 50, offset: int = 0) -> list[EventRecord]`, `get_event(event_id: str) -> EventRecord \| None`, `reset_event_for_retry(event_id: str) -> EventRecord \| None` |
 | `invoice_client.py` | HTTP client using `httpx.Client`, `Idempotency-Key`, error classification, `Retry-After` parsing, explicit `close()`. | `TemporaryInvoiceError(reason: str, retry_after: float \| None = None)`; `PermanentInvoiceError(reason: str)`; `parse_retry_after(value: str \| None, now: float) -> float \| None`; `InvoiceClient(base_url: str, api_key: str, timeout_seconds: float, transport: httpx.BaseTransport \| None = None, clock: Callable[[], float] = time.time)`: `create_invoice(request: InvoiceRequest, idempotency_key: str) -> InvoiceResponse`, `close() -> None` |
 | `worker.py` | Capped backoff calculation, single-event processing with fencing, stuck-event recovery, interruptible loop runner. | `compute_backoff_seconds(attempt: int, base_seconds: float, max_seconds: float, retry_after: float \| None = None, max_retry_after_seconds: float = 3600.0) -> float`; `OrderWorker(store: EventStore, client: InvoiceClient, settings: Settings, clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep)`: `recover_stuck() -> int`, `process_one() -> bool`, `run_forever(stop_event: threading.Event) -> None` |
 | `app.py` | FastAPI app factory, `lifespan` startup/teardown, routes, streaming body guard, safe logging. | `create_app(settings: Settings, store: EventStore \| None = None, client: InvoiceClient \| None = None, start_worker: bool = True, clock: Callable[[], float] = time.time) -> FastAPI` |
@@ -86,10 +87,11 @@ Single table `events` with indexes for worker polling and status listing:
 CREATE TABLE IF NOT EXISTS events (
     event_id        TEXT PRIMARY KEY,
     order_id        TEXT NOT NULL,
-    idempotency_key TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL,
     payload_json    TEXT NOT NULL,
     status          TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
     attempts        INTEGER NOT NULL DEFAULT 0,
+    lease_token     INTEGER NOT NULL DEFAULT 0,
     next_attempt_at REAL NOT NULL,
     locked_at       REAL,
     invoice_id      TEXT,
@@ -104,10 +106,10 @@ CREATE INDEX IF NOT EXISTS idx_events_created ON events (created_at DESC);
 
 - **Connection & concurrency:** `EventStore` opens a short-lived `sqlite3.Connection` per operation (`isolation_level=None`, `PRAGMA busy_timeout=5000`) and closes it in `finally`, avoiding cross-thread sharing between FastAPI handlers and the worker thread. `init_schema()` enables `PRAGMA journal_mode=WAL` once at startup.
 - **State lifecycle:** `pending` -> `processing` -> (`completed` | `pending` for retry | `failed`).
-- **Admin retry:** `failed` -> `pending` atomically (`WHERE event_id = ? AND status = 'failed'`), resetting `attempts = 0`, `next_attempt_at = now`, `locked_at = NULL`, `last_error = NULL`, while preserving `idempotency_key` so retries remain duplicate-safe.
-- **Idempotency key:** `f"inv-{event_id}"` derived deterministically from the unique `event_id`.
-- **Atomic claim:** Explicit `BEGIN IMMEDIATE` transaction selects one `pending` row with `next_attempt_at <= now` ordered by `next_attempt_at, created_at`, updates `status='processing'`, `locked_at=now`, `attempts=attempts+1`, and commits.
-- **Lease fencing:** `mark_completed`, `schedule_retry`, and `mark_failed` require `WHERE event_id = ? AND status = 'processing' AND attempts = ?`. If `rowcount == 0`, the method returns `False` and the worker logs a stale-lease warning without overwriting the newer state.
+- **Admin retry:** `failed` -> `pending` atomically (`WHERE event_id = ? AND status = 'failed'`), resetting `attempts = 0`, `next_attempt_at = now`, `locked_at = NULL`, `last_error = NULL`, while preserving `idempotency_key` (so retries remain duplicate-safe) and `lease_token` (so stale workers cannot collide with new leases).
+- **Idempotency key:** `f"inv-{order_id}"` derived deterministically from `order_id`. Only `event_id` has a `UNIQUE` constraint so multiple distinct events for the same `order_id` can be stored and deduplicated by the invoicing API to the same `invoice_id`.
+- **Atomic claim:** Explicit `BEGIN IMMEDIATE` transaction selects one `pending` row with `next_attempt_at <= now` ordered by `next_attempt_at, created_at`, updates `status='processing'`, `locked_at=now`, `attempts=attempts+1`, `lease_token=lease_token+1`, and commits.
+- **Lease fencing:** `mark_completed`, `schedule_retry`, and `mark_failed` require `WHERE event_id = ? AND status = 'processing' AND lease_token = ?`. If `rowcount == 0`, the method returns `False` and the worker logs a stale-lease warning without overwriting the newer state.
 
 ## 6. Error Handling
 - **Webhook ingestion (`POST /webhooks/orders`):**
@@ -120,7 +122,7 @@ CREATE INDEX IF NOT EXISTS idx_events_created ON events (created_at DESC);
   - If `attempts < max_attempts` (default `5`): compute `backoff = min(max_backoff_seconds, base_backoff_seconds * 2^(attempts-1))`. When `Retry-After` is present, cap the total delay with `delay = min(max_retry_after_seconds, max(retry_after, backoff))`; otherwise `delay = backoff`. Schedule retry with `next_attempt_at = now + delay`.
   - If `attempts >= max_attempts`: mark `failed` with sanitized reason (e.g., `max attempts reached: HTTP 503`).
 - **Permanent invoice errors** (HTTP `4xx` except `429`, or unexpected invalid stored payload):
-  - Mark `failed` immediately with short reason (status code and truncated error summary). No retries.
+  - Mark `failed` immediately with only the HTTP status code and a short internal reason (upstream response bodies are not stored or logged). No retries.
 - **Crash recovery:**
   - On worker startup and periodically in the loop, `recover_stuck_events(lease_seconds)` resets rows where `status='processing'` and `locked_at <= now - lease_seconds` back to `pending` (if `attempts < max_attempts`) or `failed` (if exhausted), recording the recovery reason.
 - **Graceful shutdown:**
@@ -146,7 +148,7 @@ CREATE INDEX IF NOT EXISTS idx_events_created ON events (created_at DESC);
 - `test_storage.py`:
   - Happy: schema initializes in WAL mode; `insert_event` stores `pending`; `get_event` and `list_events` return typed `EventRecord`.
   - Edge: duplicate `event_id` returns `(existing, False)` without overwriting payload; pagination and status filter work; `next_attempt_at == now` is claimed while `> now` is skipped; `locked_at == now - lease_seconds` is recovered while newer lock is skipped; `reset_event_for_retry` resets `attempts = 0` and keeps `idempotency_key`.
-  - Concurrency & fencing: two threads calling `claim_next_event` on the same event yield exactly one winner; `mark_completed`, `schedule_retry`, and `mark_failed` return `False` and do not modify the row when `expected_attempts` is stale.
+  - Concurrency & fencing: two threads calling `claim_next_event` on the same event yield exactly one winner; `mark_completed`, `schedule_retry`, and `mark_failed` return `False` and do not modify the row when `lease_token` is stale.
   - Error: invalid status rejected by SQLite `CHECK` constraint.
 - `test_webhook_api.py`:
   - Happy: valid signed `POST /webhooks/orders` returns `202` and persists event; `GET /health` returns `200` without auth.
@@ -159,7 +161,7 @@ CREATE INDEX IF NOT EXISTS idx_events_created ON events (created_at DESC);
   - Edge: `Retry-After` parsed as integer seconds and HTTP-date; invalid `Retry-After` ignored safely.
   - Error: `429`, `500`, `503`, timeout, and transport error raise `TemporaryInvoiceError`; `400`, `404`, `422` raise `PermanentInvoiceError`.
 - `test_worker.py` (injectable `clock` and `sleep`):
-  - Happy: claims `pending` event, calls client with `inv-{event_id}`, marks `completed` with `invoice_id`; `run_forever` stops promptly when `stop_event` is set.
+  - Happy: claims `pending` event, calls client with `event.idempotency_key` (`inv-{order_id}` from ingestion), marks `completed` with `invoice_id`; `run_forever` stops promptly when `stop_event` is set.
   - Edge: exponential backoff respects `max_backoff_seconds`; `Retry-After` overrides smaller backoff and is capped at `max_retry_after_seconds`; `process_one()` returns `False` when queue empty or event not yet due.
   - Error: temporary error retries until `max_attempts` then marks `failed`; permanent error marks `failed` immediately on attempt 1; stuck `processing` event beyond lease is recovered by `recover_stuck()` (to `pending` or `failed` if exhausted); stale worker whose lease was reclaimed cannot overwrite the new lease's status; corrupted `payload_json` marks `failed` without crashing worker.
 
@@ -205,6 +207,6 @@ CREATE INDEX IF NOT EXISTS idx_events_created ON events (created_at DESC);
 ## 10. Decisions
 - **Connection per operation vs. `threading.local()`:** Chosen short-lived connection per operation with `busy_timeout=5000` and `isolation_level=None` so FastAPI worker threads never leak SQLite handles on exit and every write uses explicit transactions.
 - **Retry budget on manual retry:** `reset_event_for_retry` resets `attempts = 0` so operators can give a failed event a fresh retry budget while preserving `idempotency_key` to prevent duplicate invoices.
-- **Fencing key:** Uses `attempts` as the monotonic fencing token (`WHERE event_id = ? AND status = 'processing' AND attempts = ?`), which increments on every claim without requiring extra columns.
+- **Fencing key:** Uses a dedicated monotonic `lease_token` column (`WHERE event_id = ? AND status = 'processing' AND lease_token = ?`) that increments on every claim and is never reset by `reset_event_for_retry`, so a delayed worker cannot overwrite a new lease after `attempts` is reset to `0`.
 - **Capped `Retry-After`:** Bounded by `max_retry_after_seconds` (default `3600.0`) so a misbehaving upstream clock or header cannot stall an event for days.
 - **Explicit `4xx` demo trigger:** `demo_invoice_api.py` rejects `order_id` starting with `BAD-` with HTTP `400`, keeping permanent-failure testing deterministic and self-contained.
